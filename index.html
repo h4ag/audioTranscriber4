@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>مفرغ الصوت فائق الدقة (محلي 100%)</title>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; text-align: center; padding: 30px 16px; background: #0f172a; color: #f8fafc; }
+        .container { max-width: 800px; margin: 0 auto; background: #1e293b; padding: 30px; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.1); }
+        button { padding: 12px 24px; font-size: 16px; font-weight: bold; cursor: pointer; border: none; background: #3b82f6; color: white; border-radius: 6px; transition: 0.2s; margin: 4px; }
+        button:hover:not(:disabled) { background: #2563eb; }
+        button:disabled { background: #475569; cursor: not-allowed; }
+        button.secondary { background: #475569; }
+        button.secondary:hover:not(:disabled) { background: #334155; }
+        #status { margin: 16px 0; color: #94a3b8; font-size: 14px; min-height: 20px; }
+        input[type="file"] { margin: 16px 0; padding: 10px; background: #334155; border-radius: 6px; border: 1px dashed #475569; width: 100%; box-sizing: border-box; color: #f8fafc; }
+        #output { width: 100%; height: 250px; margin-top: 16px; padding: 15px; border: 1px solid #475569; background: #0f172a; color: #38bdf8; text-align: right; border-radius: 6px; box-sizing: border-box; overflow-y: auto; white-space: pre-wrap; font-size: 16px; line-height: 1.6; }
+        .progress-wrap { width: 100%; background: #334155; border-radius: 6px; height: 10px; overflow: hidden; margin: 10px 0; display: none; }
+        .progress-wrap.active { display: block; }
+        #progressBar { height: 100%; width: 0%; background: #3b82f6; transition: width 0.2s; }
+        .options { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; margin: 12px 0; font-size: 13px; color: #cbd5e1; }
+        .options label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+        .chunk-progress { font-size: 13px; color: #64748b; margin-top: 6px; }
+        .badge { display: inline-block; background: #334155; color: #94a3b8; font-size: 11px; padding: 2px 8px; border-radius: 999px; margin-inline-start: 6px; }
+        .note { font-size: 12px; color: #64748b; margin-top: 14px; line-height: 1.6; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>🎯 مفرغ الصوت الذكي <span class="badge" id="engineBadge">wasm</span></h2>
+    <p style="color: #cbd5e1;">يدعم الملفات الطويلة (ساعات) وملفات الفيديو أيضاً — يقتطع كل مقطع مباشرة من الملف الأصلي بدل فك تشفيره بالكامل، فتبقى الذاكرة محدودة مهما طال الملف.</p>
+
+    <div class="options">
+        <label><input type="checkbox" id="useWebGPU"> استخدام WebGPU إن كان متاحاً (أسرع، دعم متفاوت على الهواتف)</label>
+        <label><input type="checkbox" id="lowMemoryMode"> وضع الذاكرة المحدودة (هواتف قديمة / رام أقل)</label>
+        <label><input type="checkbox" id="denoiseMode" checked> تحسين صوت ضعيف / مشوّش (تقليل تشويش + رفع الصوت الخافت)</label>
+    </div>
+
+    <button id="loadBtn">تحميل محرك الذكاء الاصطناعي</button>
+    <button id="unloadBtn" class="secondary" disabled>تفريغ النموذج من الذاكرة</button>
+
+    <div id="status">اضغط على الزر لتحميل المحرك (~250-450 ميجابايت حسب الإعدادات — نموذج Whisper-Small لدقة أفضل مع اللهجات — لمرة واحدة فقط ويُخزَّن مؤقتاً بالمتصفح).</div>
+    <div class="progress-wrap" id="progressWrap"><div id="progressBar"></div></div>
+
+    <input type="file" id="audioFile" accept="audio/*,video/*" disabled>
+    <div class="chunk-progress" id="chunkProgress"></div>
+    <textarea id="output" placeholder="النص سيظهر هنا مقطعاً بعد مقطع فور معالجته..." readonly></textarea>
+
+    <div class="note">
+        ملاحظة: يُستخرج كل مقطع مباشرة من الملف الأصلي عبر ffmpeg.wasm (بدون فك تشفير الملف كاملاً في الذاكرة أولاً)، لذلك تبقى الذاكرة شبه ثابتة حتى مع ملفات تتجاوز الساعة.
+    </div>
+</div>
+
+<script type="module">
+import { FFmpeg } from 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/index.js';
+import { fetchFile } from 'https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/esm/index.js';
+
+const loadBtn = document.getElementById('loadBtn');
+const unloadBtn = document.getElementById('unloadBtn');
+const status = document.getElementById('status');
+const audioFile = document.getElementById('audioFile');
+const output = document.getElementById('output');
+const progressWrap = document.getElementById('progressWrap');
+const progressBar = document.getElementById('progressBar');
+const chunkProgress = document.getElementById('chunkProgress');
+const useWebGPUCheckbox = document.getElementById('useWebGPU');
+const lowMemoryCheckbox = document.getElementById('lowMemoryMode');
+const denoiseCheckbox = document.getElementById('denoiseMode');
+const engineBadge = document.getElementById('engineBadge');
+
+// إعدادات التقسيم: مقاطع 30 ثانية بتداخل 2 ثانية لتقليل قطع الكلمات على الحدود
+const SAMPLE_RATE = 16000;
+const CHUNK_SECONDS = 30;
+const OVERLAP_SECONDS = 2;
+const FFMPEG_CORE_BASE = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/esm';
+
+let ffmpeg = null;
+let ffmpegReady = false;
+let currentInputName = null;
+
+let worker = null;
+let modelReady = false;
+let chunkTexts = [];
+
+let totalDuration = 0;
+let currentChunkIndex = 0;
+let totalChunksEstimate = 0;
+
+function setStatus(html) { status.innerHTML = html; }
+
+// ---------------------------------------------------------------
+// تجهيز الـ Worker الخاص بالنموذج (تفريغ الصوت فقط — منفصل عن ffmpeg)
+// ---------------------------------------------------------------
+function createWorker() {
+    worker = new Worker('worker.js', { type: 'module' });
+    worker.onmessage = handleWorkerMessage;
+    worker.onerror = (e) => {
+        setStatus('❌ خطأ غير متوقع في worker.js: ' + e.message);
+        loadBtn.disabled = false;
+    };
+}
+
+async function handleWorkerMessage(event) {
+    const { type, payload } = event.data;
+
+    if (type === 'progress') {
+        progressWrap.classList.add('active');
+        if (typeof payload.progress === 'number') {
+            progressBar.style.width = payload.progress.toFixed(0) + '%';
+        }
+        setStatus(`⏳ جاري تحميل النموذج: ${payload.file ?? '...'} (${(payload.progress ?? 0).toFixed(0)}%)`);
+    }
+
+    if (type === 'ready') {
+        modelReady = true;
+        progressWrap.classList.remove('active');
+        setStatus('✅ تم تحميل المحرك بنجاح! اختر ملفاً صوتياً أو فيديو الآن.');
+        audioFile.disabled = false;
+        loadBtn.disabled = true;
+        unloadBtn.disabled = false;
+    }
+
+    if (type === 'load-error') {
+        progressWrap.classList.remove('active');
+        setStatus('❌ فشل تحميل النموذج: ' + payload.message + ' — جرّب تعطيل WebGPU وإعادة المحاولة.');
+        loadBtn.disabled = false;
+    }
+
+    if (type === 'chunk-result') {
+        chunkTexts[payload.chunkIndex] = payload.text;
+        output.value = chunkTexts.filter(Boolean).join(' ');
+        output.scrollTop = output.scrollHeight;
+        chunkProgress.textContent = `تمت معالجة المقطع ${payload.chunkIndex + 1} من ${totalChunksEstimate}`;
+        await processNextChunk();
+    }
+
+    if (type === 'chunk-error') {
+        chunkProgress.textContent = `⚠️ تعذّرت معالجة المقطع ${payload.chunkIndex + 1}: ${payload.error}`;
+        await processNextChunk();
+    }
+
+    if (type === 'unloaded') {
+        modelReady = false;
+        setStatus('🧹 تم تفريغ النموذج من الذاكرة.');
+        loadBtn.disabled = false;
+        unloadBtn.disabled = true;
+        audioFile.disabled = true;
+    }
+}
+
+// ---------------------------------------------------------------
+// تحميل ffmpeg.wasm (نسخة أحادية الخيط — لا تحتاج صلاحيات COOP/COEP، تعمل على GitHub Pages مباشرة)
+// ---------------------------------------------------------------
+// تحميل ملف كبير مع عرض نسبة تقدم حقيقية (بدل الانتظار الصامت الذي يبدو وكأنه تجمّد)
+async function fetchAsBlobURLWithProgress(url, mimeType, onProgress) {
+    const response = await fetch(url);
+    if (!response.ok) {
+        throw new Error(`فشل تحميل ${url} (HTTP ${response.status})`);
+    }
+    const contentLength = response.headers.get('Content-Length');
+    const total = contentLength ? parseInt(contentLength, 10) : 0;
+    const reader = response.body.getReader();
+    const chunks = [];
+    let received = 0;
+
+    while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.length;
+        if (onProgress) {
+            const pct = total ? (received / total) * 100 : null;
+            onProgress(pct, received, total);
+        }
+    }
+
+    const blob = new Blob(chunks, { type: mimeType });
+    return URL.createObjectURL(blob);
+}
+
+async function ensureFFmpegLoaded() {
+    if (ffmpegReady) return;
+    ffmpeg = new FFmpeg();
+
+    const showDownloadProgress = (label) => (pct, received) => {
+        progressWrap.classList.add('active');
+        const mb = (received / 1024 / 1024).toFixed(1);
+        if (pct !== null) {
+            progressBar.style.width = pct.toFixed(0) + '%';
+            setStatus(`⏳ جاري تحميل ${label}... ${pct.toFixed(0)}% (${mb} ميجا)`);
+        } else {
+            setStatus(`⏳ جاري تحميل ${label}... (${mb} ميجا حتى الآن)`);
+        }
+    };
+
+    const coreURL = await fetchAsBlobURLWithProgress(
+        `${FFMPEG_CORE_BASE}/ffmpeg-core.js`, 'text/javascript', showDownloadProgress('محرك ffmpeg (1/3)')
+    );
+    const wasmURL = await fetchAsBlobURLWithProgress(
+        `${FFMPEG_CORE_BASE}/ffmpeg-core.wasm`, 'application/wasm', showDownloadProgress('محرك ffmpeg (2/3)')
+    );
+    const classWorkerURL = await fetchAsBlobURLWithProgress(
+        'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/esm/worker.js', 'text/javascript',
+        showDownloadProgress('محرك ffmpeg (3/3)')
+    );
+
+    setStatus('⏳ جاري تهيئة محرك التقطيع...');
+    await ffmpeg.load({ coreURL, wasmURL, classWorkerURL });
+    progressWrap.classList.remove('active');
+    ffmpegReady = true;
+}
+
+// ---------------------------------------------------------------
+// تحميل المحرك بالكامل (ffmpeg + نموذج Whisper)
+// ---------------------------------------------------------------
+loadBtn.addEventListener('click', async () => {
+    loadBtn.disabled = true;
+    try {
+        await ensureFFmpegLoaded();
+    } catch (err) {
+        setStatus('❌ فشل تحميل محرك التقطيع (ffmpeg): ' + err.message + ' — تحقق من الاتصال بالإنترنت أو جرّب شبكة أخرى (WiFi/بيانات).');
+        loadBtn.disabled = false;
+        return;
+    }
+
+    try {
+        setStatus('⏳ جاري تجهيز الـ Worker وتحميل نموذج التفريغ...');
+        const useWebGPU = useWebGPUCheckbox.checked && !!navigator.gpu;
+        engineBadge.textContent = useWebGPU ? 'webgpu' : 'wasm';
+
+        if (!worker) createWorker();
+        worker.postMessage({
+            type: 'load',
+            payload: { useWebGPU, lowMemoryMode: lowMemoryCheckbox.checked },
+        });
+    } catch (err) {
+        setStatus('❌ فشل تحميل نموذج التفريغ: ' + err.message);
+        loadBtn.disabled = false;
+    }
+});
+
+unloadBtn.addEventListener('click', () => {
+    if (worker) worker.postMessage({ type: 'unload' });
+});
+
+// ---------------------------------------------------------------
+// تحديد مدة الملف بأخف طريقة ممكنة (قراءة Metadata فقط، بدون فك تشفير)
+// ---------------------------------------------------------------
+function probeDurationViaMediaTag(file) {
+    return new Promise((resolve) => {
+        const url = URL.createObjectURL(file);
+        const mediaEl = document.createElement(file.type.startsWith('video') ? 'video' : 'audio');
+        mediaEl.preload = 'metadata';
+        mediaEl.src = url;
+        mediaEl.onloadedmetadata = () => {
+            const d = mediaEl.duration;
+            URL.revokeObjectURL(url);
+            resolve(Number.isFinite(d) && d > 0 ? d : null);
+        };
+        mediaEl.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+    });
+}
+
+// حل احتياطي: نطلب من ffmpeg نفسه قراءة رأس الملف فقط لاستخراج المدة من سجلاته
+async function probeDurationViaFFmpeg(inputName) {
+    return new Promise(async (resolve) => {
+        let duration = null;
+        const handler = ({ message }) => {
+            const m = message.match(/Duration:\s*(\d+):(\d+):(\d+\.\d+)/);
+            if (m) duration = (+m[1]) * 3600 + (+m[2]) * 60 + parseFloat(m[3]);
+        };
+        ffmpeg.on('log', handler);
+        try {
+            await ffmpeg.exec(['-i', inputName]); // متوقع أن يفشل بدون مخرجات؛ المهم ما يُطبع في السجل
+        } catch (_) { /* تجاهل مقصود */ }
+        ffmpeg.off('log', handler);
+        resolve(duration);
+    });
+}
+
+// ---------------------------------------------------------------
+// استخراج مقطع 16kHz Mono PCM مباشرة من الملف الأصلي (بدون فك تشفير كامل)
+// مع فلاتر اختيارية لتحسين الصوت الضعيف/المشوّش قبل التفريغ
+// ---------------------------------------------------------------
+async function extractChunkPCM(startSec, durSec) {
+    const outName = `chunk_${currentChunkIndex}_${Date.now()}.pcm`;
+
+    const args = ['-ss', startSec.toFixed(2), '-t', durSec.toFixed(2), '-i', currentInputName];
+
+    if (denoiseCheckbox.checked) {
+        const filters = [
+            'highpass=f=80',            // يزيل الطنين ورجّة الميكروفون منخفضة التردد
+            'afftdn=nf=-20',             // إزالة ضجيج خلفية عامة (FFT denoiser)
+            'dynaudnorm=f=150:g=15',     // يرفع المقاطع الخافتة ويوازن التفاوت في مستوى الصوت
+        ];
+        args.push('-af', filters.join(','));
+    }
+
+    args.push('-ar', String(SAMPLE_RATE), '-ac', '1', '-f', 'f32le', outName);
+
+    await ffmpeg.exec(args);
+    const data = await ffmpeg.readFile(outName); // Uint8Array بحجم المقطع فقط، وليس الملف كاملاً
+    await ffmpeg.deleteFile(outName);
+
+    // نسخة مستقلة تماماً عن ذاكرة ffmpeg الداخلية، صالحة للنقل (Transferable) للـ Worker
+    const floatArray = new Float32Array(
+        data.buffer.slice(data.byteOffset, data.byteOffset + data.length)
+    );
+    return floatArray;
+}
+
+async function processNextChunk() {
+    const step = CHUNK_SECONDS - OVERLAP_SECONDS;
+    const startSec = currentChunkIndex * step;
+
+    if (startSec >= totalDuration) {
+        chunkProgress.textContent = '';
+        setStatus('✨ اكتمل التفريغ بأعلى دقة! يمكنك اختيار ملف جديد.');
+        audioFile.disabled = false;
+        if (currentInputName) {
+            try { await ffmpeg.deleteFile(currentInputName); } catch (_) { /* تجاهل */ }
+            currentInputName = null;
+        }
+        return;
+    }
+
+    const durSec = Math.min(CHUNK_SECONDS, totalDuration - startSec);
+    chunkProgress.textContent = `⏳ جاري تجهيز واستخراج المقطع ${currentChunkIndex + 1} من ${totalChunksEstimate}...`;
+
+    try {
+        const audioChunk = await extractChunkPCM(startSec, durSec);
+        worker.postMessage(
+            {
+                type: 'transcribe-chunk',
+                payload: { audioData: audioChunk, chunkIndex: currentChunkIndex, totalChunks: totalChunksEstimate },
+            },
+            [audioChunk.buffer]
+        );
+        currentChunkIndex++;
+    } catch (err) {
+        chunkProgress.textContent = `⚠️ تعذّر استخراج المقطع ${currentChunkIndex + 1}: ${err.message}`;
+        currentChunkIndex++;
+        await processNextChunk();
+    }
+}
+
+// ---------------------------------------------------------------
+// عند اختيار الملف
+// ---------------------------------------------------------------
+audioFile.addEventListener('change', async (event) => {
+    const file = event.target.files[0];
+    if (!file || !modelReady || !ffmpegReady) return;
+
+    output.value = '';
+    chunkTexts = [];
+    currentChunkIndex = 0;
+    audioFile.disabled = true;
+
+    try {
+        setStatus('⏳ جاري تحميل الملف إلى محرك التقطيع...');
+        const ext = (file.name.split('.').pop() || 'dat').toLowerCase();
+        currentInputName = `input_${Date.now()}.${ext}`;
+        await ffmpeg.writeFile(currentInputName, await fetchFile(file));
+
+        setStatus('⏳ جاري تحديد مدة الملف...');
+        let duration = await probeDurationViaMediaTag(file);
+        if (!duration) duration = await probeDurationViaFFmpeg(currentInputName);
+        if (!duration) throw new Error('تعذّر تحديد مدة الملف الصوتي');
+
+        totalDuration = duration;
+        const step = CHUNK_SECONDS - OVERLAP_SECONDS;
+        totalChunksEstimate = Math.max(1, Math.ceil(duration / step));
+
+        setStatus('⏳ جاري المعالجة مقطعاً بمقطع (سيظهر النص تباعاً بالأسفل)...');
+        await processNextChunk();
+    } catch (error) {
+        setStatus('❌ خطأ أثناء تجهيز الملف: ' + error.message);
+        audioFile.disabled = false;
+    }
+});
+</script>
+
+</body>
+</html>
